@@ -1,0 +1,35 @@
+[package]
+name = "musicbot"
+version = "0.1.0"
+edition = "2024"
+description = "Memory-safe Discord music bot with interactive controls and live web analytics"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = "0.8"
+dashmap = "6.1"
+dotenvy = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1.0", features = ["derive"] }
+serenity = { version = "0.12", default-features = false, features = [
+    "client",
+    "gateway",
+    "model",
+    "cache",
+    "rustls_backend",
+    "voice",
+] }
+songbird = { version = "0.6", features = ["builtin-queue", "serenity", "rustls"] }
+symphonia = { version = "0.5", features = ["aac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "process"] }
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
