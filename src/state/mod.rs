@@ -24,6 +24,7 @@ pub struct CommandMetrics {
     pub stop: AtomicU64,
     pub resume: AtomicU64,
     pub skip: AtomicU64,
+    pub loop_cmd: AtomicU64,
     pub list: AtomicU64,
 }
 
@@ -35,6 +36,8 @@ pub struct CommandMetricsSnapshot {
     pub stop: u64,
     pub resume: u64,
     pub skip: u64,
+    #[serde(rename = "loop")]
+    pub loop_cmd: u64,
     pub list: u64,
 }
 
@@ -154,6 +157,7 @@ impl AppState {
             "stop" => self.command_metrics.stop.fetch_add(1, Ordering::Relaxed),
             "resume" => self.command_metrics.resume.fetch_add(1, Ordering::Relaxed),
             "skip" => self.command_metrics.skip.fetch_add(1, Ordering::Relaxed),
+            "loop" => self.command_metrics.loop_cmd.fetch_add(1, Ordering::Relaxed),
             "list" => self.command_metrics.list.fetch_add(1, Ordering::Relaxed),
             _ => 0,
         };
@@ -167,6 +171,7 @@ impl AppState {
             stop: self.command_metrics.stop.load(Ordering::Relaxed),
             resume: self.command_metrics.resume.load(Ordering::Relaxed),
             skip: self.command_metrics.skip.load(Ordering::Relaxed),
+            loop_cmd: self.command_metrics.loop_cmd.load(Ordering::Relaxed),
             list: self.command_metrics.list.load(Ordering::Relaxed),
         }
     }
@@ -305,10 +310,12 @@ mod tests {
         state.record_command("play");
         state.record_command("play");
         state.record_command("skip");
+        state.record_command("loop");
 
         let snap = state.snapshot_command_metrics();
         assert_eq!(snap.play, 2);
         assert_eq!(snap.skip, 1);
+        assert_eq!(snap.loop_cmd, 1);
         assert_eq!(snap.stop, 0);
     }
 }

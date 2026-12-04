@@ -14,7 +14,7 @@ use serde::Serialize;
 use serenity::model::id::{ChannelId, GuildId};
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
 use songbird::input::{Compose, YoutubeDl};
-use songbird::tracks::PlayMode;
+use songbird::tracks::{LoopState, PlayMode};
 
 use crate::audio::track::TrackInfo;
 use crate::state::AppState;
@@ -27,12 +27,20 @@ pub struct EnqueueOutcome {
     pub position: usize,
 }
 
+/// Outcome returned after toggling or setting loop mode on the active track.
+pub struct LoopOutcome {
+    pub track: TrackInfo,
+    pub is_looping: bool,
+    pub is_paused: bool,
+}
+
 /// Read-only snapshot of a guild's active playback queue for Discord embeds and web telemetry.
 #[derive(Clone, Debug, Serialize)]
 pub struct QueueSnapshot {
     pub guild_id: u64,
     pub guild_name: String,
     pub is_paused: bool,
+    pub is_looping: bool,
     pub position_secs: u64,
     pub now_playing: Option<TrackInfo>,
     pub upcoming: Vec<TrackInfo>,
@@ -153,6 +161,14 @@ pub async fn enqueue_track(
         requested_by: requested_by.to_string(),
     };
 
+    // Always build a fresh URL-based lazy composer so cached AuxMetadata strings are dropped
+    // immediately and track loops resolve the canonical URL directly without re-searching.
+    let stream_source = if info.url.starts_with("http") {
+        YoutubeDl::new(state.http_client.clone(), info.url.clone())
+    } else {
+        source
+    };
+
     let call_lock = state
         .songbird
         .get(guild_id)
@@ -167,7 +183,7 @@ pub async fn enqueue_track(
             );
         }
 
-        let handle = call.enqueue_input(source.into()).await;
+        let handle = call.enqueue_input(stream_source.into()).await;
         let uuid = handle.uuid().as_u128();
         let queue_pos = call.queue().len();
 
@@ -191,44 +207,62 @@ pub async fn enqueue_track(
     })
 }
 
-/// Pauses the currently active track in the guild queue (`m/stop` behavior).
-pub async fn pause_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<TrackInfo> {
+/// Pauses the currently active track in the guild queue (`m/stop` behavior) and reports loop status.
+pub async fn pause_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<(TrackInfo, bool)> {
     let call_lock = state
         .songbird
         .get(guild_id)
         .ok_or_else(|| anyhow!("Nothing is playing in this server."))?;
 
-    let current_uuid = {
+    let current = {
         let call = call_lock.lock().await;
         let current = call
             .queue()
             .current()
             .ok_or_else(|| anyhow!("No track is currently playing."))?;
         let _ = call.queue().pause();
-        current.uuid().as_u128()
+        current
     };
 
-    Ok(lookup_track_or_placeholder(state, guild_id, current_uuid))
+    let is_looping = current
+        .get_info()
+        .await
+        .map(|st| matches!(st.loops, LoopState::Infinite))
+        .unwrap_or(false);
+
+    Ok((
+        lookup_track_or_placeholder(state, guild_id, current.uuid().as_u128()),
+        is_looping,
+    ))
 }
 
-/// Resumes a paused track in the guild queue (`m/resume` behavior).
-pub async fn resume_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<TrackInfo> {
+/// Resumes a paused track in the guild queue (`m/resume` behavior) and reports loop status.
+pub async fn resume_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<(TrackInfo, bool)> {
     let call_lock = state
         .songbird
         .get(guild_id)
         .ok_or_else(|| anyhow!("Nothing is queued in this server."))?;
 
-    let current_uuid = {
+    let current = {
         let call = call_lock.lock().await;
         let current = call
             .queue()
             .current()
             .ok_or_else(|| anyhow!("No paused track to resume."))?;
         let _ = call.queue().resume();
-        current.uuid().as_u128()
+        current
     };
 
-    Ok(lookup_track_or_placeholder(state, guild_id, current_uuid))
+    let is_looping = current
+        .get_info()
+        .await
+        .map(|st| matches!(st.loops, LoopState::Infinite))
+        .unwrap_or(false);
+
+    Ok((
+        lookup_track_or_placeholder(state, guild_id, current.uuid().as_u128()),
+        is_looping,
+    ))
 }
 
 /// Skips the currently playing track and advances to the next queued item (`m/skip` behavior).
@@ -254,6 +288,46 @@ pub async fn skip_track(state: &Arc<AppState>, guild_id: GuildId) -> Result<Trac
     Ok(info)
 }
 
+/// Toggles or explicitly sets infinite lazy-stream looping on the active track (`m/loop` behavior).
+pub async fn set_or_toggle_loop(
+    state: &Arc<AppState>,
+    guild_id: GuildId,
+    desired: Option<bool>,
+) -> Result<LoopOutcome> {
+    let call_lock = state
+        .songbird
+        .get(guild_id)
+        .ok_or_else(|| anyhow!("Nothing is playing in this server."))?;
+
+    let current = {
+        let call = call_lock.lock().await;
+        call.queue()
+            .current()
+            .ok_or_else(|| anyhow!("No track is currently playing."))?
+    };
+
+    let track_state = current
+        .get_info()
+        .await
+        .map_err(|_| anyhow!("Active track already finished."))?;
+
+    let currently_looping = matches!(track_state.loops, LoopState::Infinite);
+    let enable = desired.unwrap_or(!currently_looping);
+
+    let res = if enable {
+        current.enable_loop()
+    } else {
+        current.disable_loop()
+    };
+    res.map_err(|err| anyhow!("Could not update loop mode: {err}"))?;
+
+    Ok(LoopOutcome {
+        track: lookup_track_or_placeholder(state, guild_id, current.uuid().as_u128()),
+        is_looping: enable,
+        is_paused: matches!(track_state.playing, PlayMode::Pause),
+    })
+}
+
 /// Builds a snapshot of a guild's current playback state and prunes any orphaned track metadata.
 pub async fn inspect_queue(state: &Arc<AppState>, guild_id: GuildId, fallback_name: &str) -> QueueSnapshot {
     let guild_name = state
@@ -268,6 +342,7 @@ pub async fn inspect_queue(state: &Arc<AppState>, guild_id: GuildId, fallback_na
             guild_id: guild_id.get(),
             guild_name,
             is_paused: false,
+            is_looping: false,
             position_secs: 0,
             now_playing: None,
             upcoming: Vec::new(),
@@ -285,18 +360,20 @@ pub async fn inspect_queue(state: &Arc<AppState>, guild_id: GuildId, fallback_na
             guild_id: guild_id.get(),
             guild_name,
             is_paused: false,
+            is_looping: false,
             position_secs: 0,
             now_playing: None,
             upcoming: Vec::new(),
         };
     }
 
-    let (is_paused, position_secs) = match handles[0].get_info().await {
+    let (is_paused, is_looping, position_secs) = match handles[0].get_info().await {
         Ok(track_state) => (
             matches!(track_state.playing, PlayMode::Pause),
+            matches!(track_state.loops, LoopState::Infinite),
             track_state.position.as_secs(),
         ),
-        Err(_) => (false, 0),
+        Err(_) => (false, false, 0),
     };
 
     let active_uuids: HashSet<u128> = handles.iter().map(|h| h.uuid().as_u128()).collect();
@@ -317,6 +394,7 @@ pub async fn inspect_queue(state: &Arc<AppState>, guild_id: GuildId, fallback_na
         guild_id: guild_id.get(),
         guild_name,
         is_paused,
+        is_looping,
         position_secs,
         now_playing,
         upcoming,
