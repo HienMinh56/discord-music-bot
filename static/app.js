@@ -164,6 +164,7 @@ function renderCommandBars(prefix, metrics) {
     { key: "stop", label: `${prefix}stop`, count: metrics.stop || 0 },
     { key: "resume", label: `${prefix}resume`, count: metrics.resume || 0 },
     { key: "skip", label: `${prefix}skip`, count: metrics.skip || 0 },
+    { key: "loop", label: `${prefix}loop`, count: metrics.loop || 0 },
     { key: "list", label: `${prefix}list`, count: metrics.list || 0 },
     { key: "help", label: `${prefix}help`, count: metrics.help || 0 },
   ];
@@ -211,7 +212,8 @@ function renderActiveQueues(queues, prefix) {
       if (!current) return "";
 
       const statusClass = q.is_paused ? "state-paused" : "state-playing";
-      const statusLabel = q.is_paused ? "Paused" : "Playing";
+      const baseState = q.is_paused ? "Paused" : "Playing";
+      const statusLabel = q.is_looping ? `${baseState} • 🔁 Loop` : baseState;
       const progress = `${formatSeconds(q.position_secs)} / ${formatSeconds(current.duration_secs)}`;
       const thumbHtml = current.thumbnail
         ? `<img class="track-thumb" src="${escapeHtml(current.thumbnail)}" alt="Cover" loading="lazy" />`

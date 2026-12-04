@@ -11,24 +11,33 @@ const COLOR_SUCCESS: Colour = Colour::from_rgb(16, 185, 129);
 const COLOR_WARN: Colour = Colour::from_rgb(245, 158, 11);
 const COLOR_ERROR: Colour = Colour::from_rgb(239, 68, 68);
 
-/// Builds the interactive player action row with Pause, Resume, Skip, Queue, and Help buttons.
-pub fn player_control_components(is_paused: bool) -> Vec<CreateActionRow> {
-    let pause_btn = CreateButton::new("music_stop")
-        .label("Pause")
-        .emoji('⏸')
-        .style(ButtonStyle::Secondary)
-        .disabled(is_paused);
-
-    let resume_btn = CreateButton::new("music_resume")
-        .label("Resume")
-        .emoji('▶')
-        .style(ButtonStyle::Success)
-        .disabled(!is_paused);
+/// Builds the interactive player action row with Pause/Resume toggle, Skip, Loop, Queue, and Help buttons.
+pub fn player_control_components(is_paused: bool, is_looping: bool) -> Vec<CreateActionRow> {
+    let toggle_play_btn = if is_paused {
+        CreateButton::new("music_resume")
+            .label("Resume")
+            .emoji('▶')
+            .style(ButtonStyle::Success)
+    } else {
+        CreateButton::new("music_stop")
+            .label("Pause")
+            .emoji('⏸')
+            .style(ButtonStyle::Secondary)
+    };
 
     let skip_btn = CreateButton::new("music_skip")
         .label("Skip")
         .emoji('⏭')
         .style(ButtonStyle::Primary);
+
+    let loop_btn = CreateButton::new("music_loop")
+        .label(if is_looping { "Loop: ON" } else { "Loop" })
+        .emoji('🔁')
+        .style(if is_looping {
+            ButtonStyle::Success
+        } else {
+            ButtonStyle::Secondary
+        });
 
     let list_btn = CreateButton::new("music_list")
         .label("Queue")
@@ -41,7 +50,11 @@ pub fn player_control_components(is_paused: bool) -> Vec<CreateActionRow> {
         .style(ButtonStyle::Secondary);
 
     vec![CreateActionRow::Buttons(vec![
-        pause_btn, resume_btn, skip_btn, list_btn, help_btn,
+        toggle_play_btn,
+        skip_btn,
+        loop_btn,
+        list_btn,
+        help_btn,
     ])]
 }
 
@@ -53,6 +66,7 @@ pub fn build_help_embed(prefix: &str) -> CreateEmbed {
          `{prefix}stop` — Pause the currently playing track\n\
          `{prefix}resume` — Resume playback of a paused track\n\
          `{prefix}skip` — Skip the current track and play the next song\n\
+         `{prefix}loop [on | off]` — Toggle or set infinite repeat for the active track\n\
          `{prefix}list` — Show the active playback queue and track durations"
     );
 
@@ -155,10 +169,11 @@ pub fn build_queue_embed(snapshot: &QueueSnapshot, prefix: &str) -> CreateEmbed 
             .color(COLOR_ACCENT);
     };
 
-    let state_label = if snapshot.is_paused {
-        "⏸ Paused"
-    } else {
-        "▶ Playing"
+    let state_label = match (snapshot.is_paused, snapshot.is_looping) {
+        (true, true) => "⏸ Paused • 🔁 Looping",
+        (true, false) => "⏸ Paused",
+        (false, true) => "▶ Playing • 🔁 Looping",
+        (false, false) => "▶ Playing",
     };
     let progress = format!(
         "{} / {}",

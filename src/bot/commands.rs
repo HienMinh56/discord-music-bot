@@ -1,16 +1,16 @@
 use std::sync::Arc;
 
 use serenity::all::{
-    ChannelId, ComponentInteraction, Context, CreateEmbed, CreateEmbedAuthor,
+    ChannelId, Colour, ComponentInteraction, Context, CreateEmbed, CreateEmbedAuthor,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, EditMessage,
-    GuildId, Message, UserId, Colour,
+    GuildId, Message, UserId,
 };
 
 use crate::audio;
 use crate::bot::ui;
 use crate::state::AppState;
 
-/// Dispatches a prefix-matched text command (`m/help`, `m/play`, `m/stop`, `m/resume`, `m/skip`, `m/list`).
+/// Dispatches a prefix-matched text command (`m/help`, `m/play`, `m/stop`, `m/resume`, `m/skip`, `m/loop`, `m/list`).
 pub async fn dispatch_prefix_command(
     ctx: &Context,
     msg: &Message,
@@ -54,7 +54,7 @@ pub async fn dispatch_prefix_command(
                 return;
             }
             match audio::pause_playback(state, guild_id).await {
-                Ok(track) => {
+                Ok((track, is_looping)) => {
                     state.push_activity(&guild_name, "m/stop", format!("Paused '{}'", track.title));
                     let embed = ui::build_status_embed(
                         "Playback Paused",
@@ -66,7 +66,7 @@ pub async fn dispatch_prefix_command(
                         ctx,
                         msg.channel_id,
                         embed,
-                        Some(ui::player_control_components(true)),
+                        Some(ui::player_control_components(true, is_looping)),
                     )
                     .await;
                 }
@@ -82,7 +82,7 @@ pub async fn dispatch_prefix_command(
                 return;
             }
             match audio::resume_playback(state, guild_id).await {
-                Ok(track) => {
+                Ok((track, is_looping)) => {
                     state.push_activity(&guild_name, "m/resume", format!("Resumed '{}'", track.title));
                     let embed = ui::build_status_embed(
                         "Playback Resumed",
@@ -94,7 +94,7 @@ pub async fn dispatch_prefix_command(
                         ctx,
                         msg.channel_id,
                         embed,
-                        Some(ui::player_control_components(false)),
+                        Some(ui::player_control_components(false, is_looping)),
                     )
                     .await;
                 }
@@ -122,7 +122,55 @@ pub async fn dispatch_prefix_command(
                         ctx,
                         msg.channel_id,
                         embed,
-                        Some(ui::player_control_components(false)),
+                        Some(ui::player_control_components(false, false)),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    send_embed(ctx, msg.channel_id, ui::build_error_embed(&err.to_string()), None).await;
+                }
+            }
+        }
+        "loop" => {
+            state.record_command("loop");
+            if let Err(reason) = verify_same_voice_channel(ctx, state, guild_id, msg.author.id) {
+                send_embed(ctx, msg.channel_id, ui::build_error_embed(&reason), None).await;
+                return;
+            }
+            let desired = match parse_loop_arg(args, &state.config.prefix) {
+                Ok(mode) => mode,
+                Err(usage_err) => {
+                    send_embed(ctx, msg.channel_id, ui::build_error_embed(&usage_err), None).await;
+                    return;
+                }
+            };
+            match audio::set_or_toggle_loop(state, guild_id, desired).await {
+                Ok(outcome) => {
+                    let (header, detail, action_note) = if outcome.is_looping {
+                        (
+                            "Track Loop Enabled 🔁",
+                            "The current song will repeat continuously using lazy chunk streaming.",
+                            format!("Enabled loop on '{}'", outcome.track.title),
+                        )
+                    } else {
+                        (
+                            "Track Loop Disabled",
+                            "Playback will advance normally to the next queued song when finished.",
+                            format!("Disabled loop on '{}'", outcome.track.title),
+                        )
+                    };
+                    state.push_activity(&guild_name, "m/loop", action_note);
+                    let embed = ui::build_status_embed(
+                        header,
+                        detail,
+                        &outcome.track,
+                        !outcome.is_looping,
+                    );
+                    send_embed(
+                        ctx,
+                        msg.channel_id,
+                        embed,
+                        Some(ui::player_control_components(outcome.is_paused, outcome.is_looping)),
                     )
                     .await;
                 }
@@ -142,7 +190,7 @@ pub async fn dispatch_prefix_command(
             let components = snapshot
                 .now_playing
                 .as_ref()
-                .map(|_| ui::player_control_components(snapshot.is_paused));
+                .map(|_| ui::player_control_components(snapshot.is_paused, snapshot.is_looping));
             let embed = ui::build_queue_embed(&snapshot, &state.config.prefix);
             send_embed(ctx, msg.channel_id, embed, components).await;
         }
@@ -186,12 +234,7 @@ pub async fn handle_button_interaction(
     }
 
     if let Err(reason) = verify_same_voice_channel(ctx, state, guild_id, interaction.user.id) {
-        let response = CreateInteractionResponseMessage::new()
-            .embed(ui::build_error_embed(&reason))
-            .ephemeral(true);
-        let _ = interaction
-            .create_response(&ctx.http, CreateInteractionResponse::Message(response))
-            .await;
+        reply_ephemeral_error(ctx, interaction, &reason).await;
         return;
     }
 
@@ -199,7 +242,7 @@ pub async fn handle_button_interaction(
         "music_stop" => {
             state.record_command("stop");
             match audio::pause_playback(state, guild_id).await {
-                Ok(track) => {
+                Ok((track, is_looping)) => {
                     state.push_activity(
                         &guild_name,
                         "Button: Pause",
@@ -212,7 +255,7 @@ pub async fn handle_button_interaction(
                             &track,
                             true,
                         ))
-                        .components(ui::player_control_components(true));
+                        .components(ui::player_control_components(true, is_looping));
                     let _ = interaction
                         .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
                         .await;
@@ -223,7 +266,7 @@ pub async fn handle_button_interaction(
         "music_resume" => {
             state.record_command("resume");
             match audio::resume_playback(state, guild_id).await {
-                Ok(track) => {
+                Ok((track, is_looping)) => {
                     state.push_activity(
                         &guild_name,
                         "Button: Resume",
@@ -236,7 +279,7 @@ pub async fn handle_button_interaction(
                             &track,
                             false,
                         ))
-                        .components(ui::player_control_components(false));
+                        .components(ui::player_control_components(false, is_looping));
                     let _ = interaction
                         .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
                         .await;
@@ -260,7 +303,45 @@ pub async fn handle_button_interaction(
                             &track,
                             false,
                         ))
-                        .components(ui::player_control_components(false));
+                        .components(ui::player_control_components(false, false));
+                    let _ = interaction
+                        .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
+                        .await;
+                }
+                Err(err) => reply_ephemeral_error(ctx, interaction, &err.to_string()).await,
+            }
+        }
+        "music_loop" => {
+            state.record_command("loop");
+            match audio::set_or_toggle_loop(state, guild_id, None).await {
+                Ok(outcome) => {
+                    let (header, detail) = if outcome.is_looping {
+                        (
+                            "Track Loop Enabled 🔁",
+                            format!("Enabled by **{}**.", interaction.user.name),
+                        )
+                    } else {
+                        (
+                            "Track Loop Disabled",
+                            format!("Disabled by **{}**.", interaction.user.name),
+                        )
+                    };
+                    state.push_activity(
+                        &guild_name,
+                        "Button: Loop",
+                        format!(
+                            "{} set loop={} on '{}'",
+                            interaction.user.name, outcome.is_looping, outcome.track.title
+                        ),
+                    );
+                    let msg = CreateInteractionResponseMessage::new()
+                        .embed(ui::build_status_embed(
+                            header,
+                            &detail,
+                            &outcome.track,
+                            !outcome.is_looping,
+                        ))
+                        .components(ui::player_control_components(outcome.is_paused, outcome.is_looping));
                     let _ = interaction
                         .create_response(&ctx.http, CreateInteractionResponse::Message(msg))
                         .await;
@@ -269,6 +350,18 @@ pub async fn handle_button_interaction(
             }
         }
         _ => {}
+    }
+}
+
+/// Parses optional `on` / `off` arguments for the `m/loop` command.
+pub fn parse_loop_arg(args: &str, prefix: &str) -> Result<Option<bool>, String> {
+    match args.trim().to_ascii_lowercase().as_str() {
+        "" | "toggle" => Ok(None),
+        "on" | "enable" | "true" | "1" => Ok(Some(true)),
+        "off" | "disable" | "false" | "0" => Ok(Some(false)),
+        _ => Err(format!(
+            "Invalid loop option. Use `{prefix}loop`, `{prefix}loop on`, or `{prefix}loop off`."
+        )),
     }
 }
 
@@ -329,7 +422,7 @@ async fn handle_play(
                 format!("Queued '{}' (#{})", outcome.track.title, outcome.position),
             );
             let embed = ui::build_play_embed(&outcome.track, outcome.position);
-            let components = ui::player_control_components(false);
+            let components = ui::player_control_components(false, false);
 
             if let Some(mut existing) = pending_msg {
                 let edit = EditMessage::new().embed(embed).components(components);
@@ -410,4 +503,19 @@ fn verify_same_voice_channel(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_loop_arg;
+
+    /// Verifies toggle, explicit enable/disable, and invalid argument handling for `m/loop`.
+    #[test]
+    fn parses_loop_arguments_accurately() {
+        assert_eq!(parse_loop_arg("", "m/"), Ok(None));
+        assert_eq!(parse_loop_arg("toggle", "m/"), Ok(None));
+        assert_eq!(parse_loop_arg("on", "m/"), Ok(Some(true)));
+        assert_eq!(parse_loop_arg("OFF", "m/"), Ok(Some(false)));
+        assert!(parse_loop_arg("forever", "m/").is_err());
+    }
 }

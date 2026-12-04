@@ -11,9 +11,10 @@ A clean, memory-safe Discord music bot written in **Rust** (`Serenity` + `Songbi
 | `m/stop` | Pause the currently playing track |
 | `m/resume` | Resume playback of a paused track |
 | `m/skip` | Skip the active song and advance to the next track |
+| `m/loop [on\|off]` | Toggle or set infinite repeat for the currently playing track |
 | `m/list` | Display the current server playback queue and durations |
 
-Every player and queue message also attaches interactive English buttons (**Pause**, **Resume**, **Skip**, **Queue**, **Help**).
+Every player and queue message also attaches interactive English buttons (**Pause/Resume**, **Skip**, **Loop**, **Queue**, **Help**).
 
 ## Project Structure
 

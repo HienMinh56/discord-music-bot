@@ -74,7 +74,7 @@ impl EventHandler for BotHandler {
         let normalized = raw_cmd.to_ascii_lowercase();
         if matches!(
             normalized.as_str(),
-            "help" | "play" | "stop" | "resume" | "skip" | "list"
+            "help" | "play" | "stop" | "resume" | "skip" | "loop" | "list"
         ) {
             commands::dispatch_prefix_command(&ctx, &msg, &self.state, &normalized, args).await;
         }
