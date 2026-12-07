@@ -46,7 +46,7 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> Json<DashboardStat
     let memory_mb = (mem_bytes as f64) / (1024.0 * 1024.0);
 
     let active_queues = audio::collect_active_queues(&state).await;
-    let active_voice_sessions = active_queues.len();
+    let command_metrics = state.snapshot_command_metrics();
 
     Json(DashboardStats {
         bot_name,
@@ -55,12 +55,12 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> Json<DashboardStat
         max_queue_size: state.config.max_queue_size,
         uptime_secs: state.started_at.elapsed().as_secs(),
         guild_count: state.guild_count.load(Ordering::Relaxed),
-        active_voice_sessions,
-        total_commands: state.total_commands.load(Ordering::Relaxed),
+        active_voice_sessions: active_queues.len(),
+        total_commands: command_metrics.total(),
         total_tracks_played: state.total_tracks_played.load(Ordering::Relaxed),
         memory_mb: (memory_mb * 100.0).round() / 100.0,
         cpu_percent: (cpu_percent * 10.0).round() / 10.0,
-        command_metrics: state.snapshot_command_metrics(),
+        command_metrics,
         active_queues,
         recent_activities: state.recent_activities(),
     })

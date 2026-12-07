@@ -33,7 +33,8 @@ musicbot/
     ├── state/
     │   └── mod.rs        # Lock-free atomics, bounded ring buffers & PID monitor
     ├── audio/
-    │   ├── mod.rs        # Lazy YoutubeDl streaming, queue control & Weak<T> cleanup
+    │   ├── mod.rs        # Concurrent voice join, pre-warmed queue control & Weak<T> cleanup
+    │   ├── resolver.rs   # Fast InnerTube search, single-pass yt-dlp & bounded 48-slot cache
     │   └── track.rs      # Track metadata model & duration formatter
     ├── bot/
     │   ├── mod.rs        # Serenity client builder (max_messages = 0)

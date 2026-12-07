@@ -3,8 +3,8 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use serenity::all::{
-    ActivityData, ChannelId, Context, EventHandler, GuildId, Interaction, Message, Ready,
-    VoiceState,
+    ActivityData, ChannelId, Context, EventHandler, Guild, GuildId, Interaction, Message, Ready,
+    UnavailableGuild, VoiceState,
 };
 use tracing::info;
 
@@ -43,11 +43,29 @@ impl EventHandler for BotHandler {
 
     /// Updates cached server count once initial guild shards finish loading.
     async fn cache_ready(&self, ctx: Context, guilds: Vec<GuildId>) {
-        let count = guilds.len().max(ctx.cache.guild_count());
-        self.state.guild_count.store(count, Ordering::Relaxed);
+        self.state
+            .guild_count
+            .store(guilds.len().max(ctx.cache.guild_count()), Ordering::Relaxed);
     }
 
-    /// Parses incoming messages for the configured prefix without allocating unnecessary strings.
+    /// Keeps guild telemetry count accurate when the bot joins a new server.
+    async fn guild_create(&self, ctx: Context, _guild: Guild, _is_new: Option<bool>) {
+        self.state
+            .guild_count
+            .store(ctx.cache.guild_count(), Ordering::Relaxed);
+    }
+
+    /// Purges voice resources and updates guild count if the bot leaves or is removed from a server.
+    async fn guild_delete(&self, ctx: Context, incomplete: UnavailableGuild, _full: Option<Guild>) {
+        if !incomplete.unavailable {
+            audio::disconnect_guild(&self.state, incomplete.id).await;
+        }
+        self.state
+            .guild_count
+            .store(ctx.cache.guild_count(), Ordering::Relaxed);
+    }
+
+    /// Parses incoming messages for the configured prefix without unnecessary heap allocations.
     async fn message(&self, ctx: Context, msg: Message) {
         if msg.author.bot {
             return;
@@ -66,10 +84,9 @@ impl EventHandler for BotHandler {
             return;
         }
 
-        let (raw_cmd, args) = match body.split_once(char::is_whitespace) {
-            Some((cmd, rest)) => (cmd, rest.trim()),
-            None => (body, ""),
-        };
+        let (raw_cmd, args) = body
+            .split_once(char::is_whitespace)
+            .map_or((body, ""), |(cmd, rest)| (cmd, rest.trim()));
 
         let normalized = raw_cmd.to_ascii_lowercase();
         if matches!(
@@ -80,7 +97,7 @@ impl EventHandler for BotHandler {
         }
     }
 
-    /// Routes interactive player button clicks to the command controller.
+    /// Routes interactive player button clicks to the unified command controller.
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
         if let Interaction::Component(component) = interaction {
             commands::handle_button_interaction(&ctx, &component, &self.state).await;
@@ -94,26 +111,24 @@ impl EventHandler for BotHandler {
         };
 
         let bot_id = ctx.cache.current_user().id;
-
-        // If the bot itself was disconnected from voice, purge all guild audio resources immediately.
         if new.user_id == bot_id && new.channel_id.is_none() {
             audio::disconnect_guild(&self.state, guild_id).await;
             return;
         }
 
-        let bot_channel_id = match self.state.songbird.get(guild_id) {
-            Some(call_lock) => {
-                let call = call_lock.lock().await;
-                call.current_channel().map(|ch| ChannelId::new(ch.0.get()))
-            }
-            None => None,
+        let Some(call_lock) = self.state.songbird.get(guild_id) else {
+            return;
         };
-
-        let Some(active_ch) = bot_channel_id else {
+        let Some(active_ch) = call_lock
+            .lock()
+            .await
+            .current_channel()
+            .map(|ch| ChannelId::new(ch.0.get()))
+        else {
             return;
         };
 
-        let humans_remaining = {
+        let has_human_listener = {
             let Some(guild) = ctx.cache.guild(guild_id) else {
                 return;
             };
@@ -121,17 +136,16 @@ impl EventHandler for BotHandler {
                 .voice_states
                 .values()
                 .filter(|vs| vs.channel_id == Some(active_ch) && vs.user_id != bot_id)
-                .filter(|vs| {
+                .any(|vs| {
                     vs.member
                         .as_ref()
                         .map(|m| !m.user.bot)
                         .or_else(|| guild.members.get(&vs.user_id).map(|m| !m.user.bot))
                         .unwrap_or(true)
                 })
-                .count()
         };
 
-        if humans_remaining == 0 {
+        if !has_human_listener {
             let guild_name = commands::resolve_guild_name(&ctx, guild_id);
             audio::disconnect_guild(&self.state, guild_id).await;
             self.state.push_activity(

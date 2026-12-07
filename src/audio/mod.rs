@@ -1,3 +1,4 @@
+pub mod resolver;
 pub mod track;
 
 // Links enabled Symphonia codec features (AAC, MP4, MKV/WebM, MP3, Ogg/Vorbis, WAV) into Songbird's decoder registry.
@@ -13,9 +14,9 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serenity::model::id::{ChannelId, GuildId};
 use songbird::events::{Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent};
-use songbird::input::{Compose, YoutubeDl};
-use songbird::tracks::{LoopState, PlayMode};
+use songbird::tracks::{LoopState, PlayMode, Track};
 
+use crate::audio::resolver::resolve_and_prepare_input;
 use crate::audio::track::TrackInfo;
 use crate::state::AppState;
 
@@ -46,6 +47,21 @@ pub struct QueueSnapshot {
     pub upcoming: Vec<TrackInfo>,
 }
 
+impl QueueSnapshot {
+    /// Creates an empty queue snapshot when no tracks are active in a guild.
+    fn empty(guild_id: GuildId, guild_name: String) -> Self {
+        Self {
+            guild_id: guild_id.get(),
+            guild_name,
+            is_paused: false,
+            is_looping: false,
+            position_secs: 0,
+            now_playing: None,
+            upcoming: Vec::new(),
+        }
+    }
+}
+
 /// Weak-reference track lifecycle listener that purges track metadata without `Arc` cycles.
 #[derive(Clone)]
 struct TrackCleanupNotifier {
@@ -56,44 +72,38 @@ struct TrackCleanupNotifier {
 
 #[async_trait]
 impl VoiceEventHandler for TrackCleanupNotifier {
-    /// Cleans up finished track metadata and schedules an idle voice disconnect check.
+    /// Cleans up finished track metadata and arms a single idle-disconnect timer when the queue empties.
     async fn act(&self, _ctx: &EventContext<'_>) -> Option<Event> {
-        if let Some(state) = self.state.upgrade() {
-            state.remove_track_meta(self.guild_id, self.track_uuid);
-            schedule_idle_disconnect(Arc::downgrade(&state), self.guild_id);
+        if let Some(state) = self.state.upgrade()
+            && state.remove_track_meta(self.guild_id, self.track_uuid)
+        {
+            let weak = Arc::downgrade(&state);
+            let gid = self.guild_id;
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(IDLE_DISCONNECT_SECS)).await;
+                let Some(st) = weak.upgrade() else {
+                    return;
+                };
+                let is_idle = match st.songbird.get(gid) {
+                    Some(lock) => lock.lock().await.queue().is_empty(),
+                    None => true,
+                };
+                if is_idle {
+                    disconnect_guild(&st, gid).await;
+                    st.push_activity(
+                        format!("Guild {gid}"),
+                        "Auto-Leave",
+                        "Disconnected idle voice session to free audio buffers",
+                    );
+                }
+            });
+            state.set_idle_timer(self.guild_id, timer);
         }
         None
     }
 }
 
-/// Spawns a bounded delayed check that disconnects the voice driver if the queue stays idle.
-fn schedule_idle_disconnect(weak_state: Weak<AppState>, guild_id: GuildId) {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(IDLE_DISCONNECT_SECS)).await;
-        let Some(state) = weak_state.upgrade() else {
-            return;
-        };
-
-        let is_empty = if let Some(call_lock) = state.songbird.get(guild_id) {
-            let call = call_lock.lock().await;
-            call.queue().is_empty()
-        } else {
-            true
-        };
-
-        if is_empty && state.songbird.get(guild_id).is_some() {
-            let _ = state.songbird.remove(guild_id).await;
-            state.clear_guild_meta(guild_id);
-            state.push_activity(
-                format!("Guild {guild_id}"),
-                "Auto-Leave",
-                "Disconnected idle voice session to free audio buffers",
-            );
-        }
-    });
-}
-
-/// Connects to the target voice channel (self-deafened to save memory), resolves audio lazily, and enqueues it.
+/// Connects to voice and resolves/pre-warms the audio stream concurrently for near-zero startup latency.
 pub async fn enqueue_track(
     state: &Arc<AppState>,
     guild_id: GuildId,
@@ -107,72 +117,57 @@ pub async fn enqueue_track(
         bail!("Please provide a song name or URL.");
     }
 
-    let need_join = match state.songbird.get(guild_id) {
+    let (need_join, prewarm_live_stream) = match state.songbird.get(guild_id) {
         Some(call_lock) => {
             let call = call_lock.lock().await;
-            if call.queue().len() >= state.config.max_queue_size {
+            let q_len = call.queue().len();
+            if q_len >= state.config.max_queue_size {
                 bail!(
                     "Queue limit reached ({} tracks max). Skip or wait before adding more.",
                     state.config.max_queue_size
                 );
             }
-            call.current_channel()
+            let wrong_channel = call
+                .current_channel()
                 .map(|ch| ch.0.get() != voice_channel_id.get())
-                .unwrap_or(true)
+                .unwrap_or(true);
+            (wrong_channel, q_len == 0)
         }
-        None => true,
+        None => (true, true),
     };
 
-    if need_join {
-        let call_lock = state
-            .songbird
-            .join(guild_id, voice_channel_id)
-            .await
-            .map_err(|err| anyhow!("Failed to join voice channel: {err}"))?;
-        let mut call = call_lock.lock().await;
-        let _ = call.deafen(true).await;
-    }
-
-    let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-    let mut source = if is_url {
-        YoutubeDl::new(state.http_client.clone(), trimmed.to_string())
-    } else {
-        YoutubeDl::new_search(state.http_client.clone(), trimmed.to_string())
+    let join_fut = async {
+        if need_join {
+            let call_lock = state
+                .songbird
+                .join(guild_id, voice_channel_id)
+                .await
+                .map_err(|err| anyhow!("Failed to join voice channel: {err}"))?;
+            let _ = call_lock.lock().await.deafen(true).await;
+        }
+        Ok::<(), anyhow::Error>(())
     };
 
-    let meta = source
-        .aux_metadata()
-        .await
-        .map_err(|err| anyhow!("Could not resolve audio track via yt-dlp: {err}"))?;
+    let resolve_fut = resolve_and_prepare_input(
+        &state.http_client,
+        &state.resolve_cache,
+        trimmed,
+        requested_by,
+        prewarm_live_stream,
+    );
 
-    let info = TrackInfo {
-        title: meta
-            .title
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| trimmed.to_string()),
-        artist: meta
-            .artist
-            .or(meta.channel)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Unknown Artist".to_string()),
-        url: meta.source_url.unwrap_or_else(|| trimmed.to_string()),
-        thumbnail: meta.thumbnail,
-        duration_secs: meta.duration.map(|d| d.as_secs()),
-        requested_by: requested_by.to_string(),
-    };
-
-    // Always build a fresh URL-based lazy composer so cached AuxMetadata strings are dropped
-    // immediately and track loops resolve the canonical URL directly without re-searching.
-    let stream_source = if info.url.starts_with("http") {
-        YoutubeDl::new(state.http_client.clone(), info.url.clone())
-    } else {
-        source
-    };
+    let (_, (info, prepared_input)) = tokio::try_join!(join_fut, resolve_fut)?;
 
     let call_lock = state
         .songbird
         .get(guild_id)
         .ok_or_else(|| anyhow!("Voice connection closed unexpectedly."))?;
+
+    let preload_time = info
+        .duration_secs
+        .map(Duration::from_secs)
+        .filter(|&dur| dur > Duration::from_secs(6))
+        .map(|dur| dur - Duration::from_secs(5));
 
     let (track_uuid, position) = {
         let mut call = call_lock.lock().await;
@@ -183,7 +178,7 @@ pub async fn enqueue_track(
             );
         }
 
-        let handle = call.enqueue_input(stream_source.into()).await;
+        let handle = call.enqueue_with_preload(Track::from(prepared_input), preload_time);
         let uuid = handle.uuid().as_u128();
         let queue_pos = call.queue().len();
 
@@ -207,8 +202,8 @@ pub async fn enqueue_track(
     })
 }
 
-/// Pauses the currently active track in the guild queue (`m/stop` behavior) and reports loop status.
-pub async fn pause_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<(TrackInfo, bool)> {
+/// Pauses (`pause = true`) or resumes (`pause = false`) the active guild track and reports loop state.
+pub async fn set_paused(state: &Arc<AppState>, guild_id: GuildId, pause: bool) -> Result<(TrackInfo, bool)> {
     let call_lock = state
         .songbird
         .get(guild_id)
@@ -216,12 +211,19 @@ pub async fn pause_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<
 
     let current = {
         let call = call_lock.lock().await;
-        let current = call
-            .queue()
-            .current()
-            .ok_or_else(|| anyhow!("No track is currently playing."))?;
-        let _ = call.queue().pause();
-        current
+        let handle = call.queue().current().ok_or_else(|| {
+            if pause {
+                anyhow!("No track is currently playing.")
+            } else {
+                anyhow!("No paused track to resume.")
+            }
+        })?;
+        let _ = if pause {
+            call.queue().pause()
+        } else {
+            call.queue().resume()
+        };
+        handle
     };
 
     let is_looping = current
@@ -230,39 +232,7 @@ pub async fn pause_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<
         .map(|st| matches!(st.loops, LoopState::Infinite))
         .unwrap_or(false);
 
-    Ok((
-        lookup_track_or_placeholder(state, guild_id, current.uuid().as_u128()),
-        is_looping,
-    ))
-}
-
-/// Resumes a paused track in the guild queue (`m/resume` behavior) and reports loop status.
-pub async fn resume_playback(state: &Arc<AppState>, guild_id: GuildId) -> Result<(TrackInfo, bool)> {
-    let call_lock = state
-        .songbird
-        .get(guild_id)
-        .ok_or_else(|| anyhow!("Nothing is queued in this server."))?;
-
-    let current = {
-        let call = call_lock.lock().await;
-        let current = call
-            .queue()
-            .current()
-            .ok_or_else(|| anyhow!("No paused track to resume."))?;
-        let _ = call.queue().resume();
-        current
-    };
-
-    let is_looping = current
-        .get_info()
-        .await
-        .map(|st| matches!(st.loops, LoopState::Infinite))
-        .unwrap_or(false);
-
-    Ok((
-        lookup_track_or_placeholder(state, guild_id, current.uuid().as_u128()),
-        is_looping,
-    ))
+    Ok((lookup_track(state, guild_id, current.uuid().as_u128()), is_looping))
 }
 
 /// Skips the currently playing track and advances to the next queued item (`m/skip` behavior).
@@ -283,7 +253,7 @@ pub async fn skip_track(state: &Arc<AppState>, guild_id: GuildId) -> Result<Trac
         uuid
     };
 
-    let info = lookup_track_or_placeholder(state, guild_id, skipped_uuid);
+    let info = lookup_track(state, guild_id, skipped_uuid);
     state.remove_track_meta(guild_id, skipped_uuid);
     Ok(info)
 }
@@ -299,21 +269,19 @@ pub async fn set_or_toggle_loop(
         .get(guild_id)
         .ok_or_else(|| anyhow!("Nothing is playing in this server."))?;
 
-    let current = {
-        let call = call_lock.lock().await;
-        call.queue()
-            .current()
-            .ok_or_else(|| anyhow!("No track is currently playing."))?
-    };
+    let current = call_lock
+        .lock()
+        .await
+        .queue()
+        .current()
+        .ok_or_else(|| anyhow!("No track is currently playing."))?;
 
     let track_state = current
         .get_info()
         .await
         .map_err(|_| anyhow!("Active track already finished."))?;
 
-    let currently_looping = matches!(track_state.loops, LoopState::Infinite);
-    let enable = desired.unwrap_or(!currently_looping);
-
+    let enable = desired.unwrap_or(!matches!(track_state.loops, LoopState::Infinite));
     let res = if enable {
         current.enable_loop()
     } else {
@@ -322,13 +290,13 @@ pub async fn set_or_toggle_loop(
     res.map_err(|err| anyhow!("Could not update loop mode: {err}"))?;
 
     Ok(LoopOutcome {
-        track: lookup_track_or_placeholder(state, guild_id, current.uuid().as_u128()),
+        track: lookup_track(state, guild_id, current.uuid().as_u128()),
         is_looping: enable,
         is_paused: matches!(track_state.playing, PlayMode::Pause),
     })
 }
 
-/// Builds a snapshot of a guild's current playback state and prunes any orphaned track metadata.
+/// Builds a snapshot of a guild's current playback state in a single metadata pass and prunes stale entries.
 pub async fn inspect_queue(state: &Arc<AppState>, guild_id: GuildId, fallback_name: &str) -> QueueSnapshot {
     let guild_name = state
         .guild_meta
@@ -338,66 +306,45 @@ pub async fn inspect_queue(state: &Arc<AppState>, guild_id: GuildId, fallback_na
 
     let Some(call_lock) = state.songbird.get(guild_id) else {
         state.clear_guild_meta(guild_id);
-        return QueueSnapshot {
-            guild_id: guild_id.get(),
-            guild_name,
-            is_paused: false,
-            is_looping: false,
-            position_secs: 0,
-            now_playing: None,
-            upcoming: Vec::new(),
-        };
+        return QueueSnapshot::empty(guild_id, guild_name);
     };
 
-    let handles = {
-        let call = call_lock.lock().await;
-        call.queue().current_queue()
-    };
-
+    let handles = call_lock.lock().await.queue().current_queue();
     if handles.is_empty() {
-        state.clear_guild_meta(guild_id);
-        return QueueSnapshot {
-            guild_id: guild_id.get(),
-            guild_name,
-            is_paused: false,
-            is_looping: false,
-            position_secs: 0,
-            now_playing: None,
-            upcoming: Vec::new(),
-        };
+        return QueueSnapshot::empty(guild_id, guild_name);
     }
 
     let (is_paused, is_looping, position_secs) = match handles[0].get_info().await {
-        Ok(track_state) => (
-            matches!(track_state.playing, PlayMode::Pause),
-            matches!(track_state.loops, LoopState::Infinite),
-            track_state.position.as_secs(),
+        Ok(st) => (
+            matches!(st.playing, PlayMode::Pause),
+            matches!(st.loops, LoopState::Infinite),
+            st.position.as_secs(),
         ),
         Err(_) => (false, false, 0),
     };
 
-    let active_uuids: HashSet<u128> = handles.iter().map(|h| h.uuid().as_u128()).collect();
-    if let Some(mut meta_entry) = state.guild_meta.get_mut(&guild_id) {
-        meta_entry.tracks.retain(|uuid, _| active_uuids.contains(uuid));
+    let uuids: Vec<u128> = handles.iter().map(|h| h.uuid().as_u128()).collect();
+    let active_set: HashSet<u128> = uuids.iter().copied().collect();
+
+    let mut resolved = Vec::with_capacity(uuids.len());
+    if let Some(mut entry) = state.guild_meta.get_mut(&guild_id) {
+        entry.tracks.retain(|id, _| active_set.contains(id));
+        for id in &uuids {
+            resolved.push(entry.tracks.get(id).cloned().unwrap_or_else(placeholder_track));
+        }
+    } else {
+        resolved.resize_with(uuids.len(), placeholder_track);
     }
 
-    let mut iter = handles.into_iter();
-    let now_playing = iter
-        .next()
-        .map(|h| lookup_track_or_placeholder(state, guild_id, h.uuid().as_u128()));
-
-    let upcoming = iter
-        .map(|h| lookup_track_or_placeholder(state, guild_id, h.uuid().as_u128()))
-        .collect();
-
+    let mut iter = resolved.into_iter();
     QueueSnapshot {
         guild_id: guild_id.get(),
         guild_name,
         is_paused,
         is_looping,
         position_secs,
-        now_playing,
-        upcoming,
+        now_playing: iter.next(),
+        upcoming: iter.collect(),
     }
 }
 
@@ -409,16 +356,24 @@ pub async fn disconnect_guild(state: &Arc<AppState>, guild_id: GuildId) {
     state.clear_guild_meta(guild_id);
 }
 
+/// Disconnects all active voice sessions cleanly during application shutdown.
+pub async fn disconnect_all_guilds(state: &Arc<AppState>) {
+    let guild_ids: Vec<GuildId> = state.guild_meta.iter().map(|entry| *entry.key()).collect();
+    for guild_id in guild_ids {
+        disconnect_guild(state, guild_id).await;
+    }
+}
+
 /// Collects queue snapshots for all guilds that currently hold active tracks.
 pub async fn collect_active_queues(state: &Arc<AppState>) -> Vec<QueueSnapshot> {
-    let guild_ids: Vec<(GuildId, String)> = state
+    let guilds: Vec<(GuildId, String)> = state
         .guild_meta
         .iter()
         .map(|entry| (*entry.key(), entry.value().guild_name.clone()))
         .collect();
 
-    let mut snapshots = Vec::with_capacity(guild_ids.len());
-    for (guild_id, name) in guild_ids {
+    let mut snapshots = Vec::with_capacity(guilds.len());
+    for (guild_id, name) in guilds {
         let snap = inspect_queue(state, guild_id, &name).await;
         if snap.now_playing.is_some() {
             snapshots.push(snap);
@@ -428,17 +383,22 @@ pub async fn collect_active_queues(state: &Arc<AppState>) -> Vec<QueueSnapshot> 
 }
 
 /// Retrieves stored track metadata by UUID or returns a lightweight fallback descriptor.
-fn lookup_track_or_placeholder(state: &Arc<AppState>, guild_id: GuildId, uuid: u128) -> TrackInfo {
+fn lookup_track(state: &Arc<AppState>, guild_id: GuildId, uuid: u128) -> TrackInfo {
     state
         .guild_meta
         .get(&guild_id)
         .and_then(|entry| entry.tracks.get(&uuid).cloned())
-        .unwrap_or_else(|| TrackInfo {
-            title: "Streaming Track".to_string(),
-            artist: "Unknown Artist".to_string(),
-            url: String::new(),
-            thumbnail: None,
-            duration_secs: None,
-            requested_by: "User".to_string(),
-        })
+        .unwrap_or_else(placeholder_track)
+}
+
+/// Creates a minimal fallback descriptor if track metadata is unavailable.
+fn placeholder_track() -> TrackInfo {
+    TrackInfo {
+        title: "Streaming Track".to_string(),
+        artist: "Unknown Artist".to_string(),
+        url: String::new(),
+        thumbnail: None,
+        duration_secs: None,
+        requested_by: "User".to_string(),
+    }
 }
