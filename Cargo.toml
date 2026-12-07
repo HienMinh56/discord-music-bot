@@ -12,6 +12,7 @@ dashmap = "6.1"
 dotenvy = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 serenity = { version = "0.12", default-features = false, features = [
     "client",
     "gateway",
@@ -24,9 +25,12 @@ songbird = { version = "0.6", features = ["builtin-queue", "serenity", "rustls"]
 symphonia = { version = "0.5", features = ["aac", "isomp4", "mkv", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "process"] }
-tower-http = { version = "0.6", features = ["fs", "cors"] }
+tower-http = { version = "0.6", features = ["fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

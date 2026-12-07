@@ -1,3 +1,5 @@
+#![deny(unused)]
+
 mod audio;
 mod bot;
 mod config;
@@ -21,9 +23,7 @@ async fn main() -> Result<()> {
     init_tracing();
 
     let config = AppConfig::from_env()?;
-    let songbird = Songbird::serenity();
-    let state = AppState::new(config.clone(), songbird)?;
-
+    let state = AppState::new(config.clone(), Songbird::serenity())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let web_state = Arc::clone(&state);
@@ -33,8 +33,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    if let Some(token) = config.discord_token.clone() {
-        let mut discord_client = bot::build_discord_client(&token, Arc::clone(&state)).await?;
+    if let Some(token) = config.discord_token.as_deref() {
+        let mut discord_client = bot::build_discord_client(token, Arc::clone(&state)).await?;
         let shard_manager = Arc::clone(&discord_client.shard_manager);
 
         let bot_handle = tokio::spawn(async move {
@@ -43,12 +43,12 @@ async fn main() -> Result<()> {
             }
         });
 
-        wait_for_shutdown_signal().await;
+        let _ = tokio::signal::ctrl_c().await;
         info!("Shutting down Discord shards, voice sessions, and web server...");
 
         let _ = shutdown_tx.send(true);
         shard_manager.shutdown_all().await;
-        cleanup_all_voice_sessions(&state).await;
+        audio::disconnect_all_guilds(&state).await;
 
         let _ = tokio::join!(bot_handle, web_handle);
     } else {
@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
             "Set DISCORD_TOKEN in .env to connect the bot to Discord",
         );
 
-        wait_for_shutdown_signal().await;
+        let _ = tokio::signal::ctrl_c().await;
         info!("Shutting down web server...");
         let _ = shutdown_tx.send(true);
         let _ = web_handle.await;
@@ -80,17 +80,4 @@ fn init_tracing() {
         .with_target(false)
         .compact()
         .init();
-}
-
-/// Awaits OS termination (`Ctrl+C`) to trigger deterministic resource cleanup.
-async fn wait_for_shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-}
-
-/// Disconnects any active voice drivers and clears guild metadata maps prior to process exit.
-async fn cleanup_all_voice_sessions(state: &Arc<AppState>) {
-    let active_guilds: Vec<_> = state.guild_meta.iter().map(|entry| *entry.key()).collect();
-    for guild_id in active_guilds {
-        audio::disconnect_guild(state, guild_id).await;
-    }
 }
