@@ -20,7 +20,11 @@ impl AppConfig {
         let discord_token = env::var("DISCORD_TOKEN")
             .ok()
             .map(|val| val.trim().to_string())
-            .filter(|val| !val.is_empty() && val != "your_discord_bot_token_here");
+            .filter(|val| {
+                !val.is_empty()
+                    && val != "your_discord_bot_token_here"
+                    && val != "ENTER_YOUR_BOT_TOKEN_HERE"
+            });
 
         let prefix = env::var("BOT_PREFIX")
             .ok()
